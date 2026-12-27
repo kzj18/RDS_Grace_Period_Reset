@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "status": "confirmed",
+  "confirmed_at": "2026-12-28",
+  "mode": "development",
+  "repository": {
+    "shape": "multi-entry",
+    "default_work_type": "tooling",
+    "tech_stack": {
+      "implemented": {
+        "languages": ["batch", "powershell"]
+      }
+    }
+  }
+}
