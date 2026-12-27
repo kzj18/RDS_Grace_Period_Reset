@@ -138,6 +138,13 @@ function New-ProductionOperations {
         if ($svc.State -eq 'Stopped') {
             return [pscustomobject]@{ State = 'Stopped'; Forced = $false }
         }
+        foreach ($dep in @('UmRdpService', 'SessionEnv')) {
+            $depSvc = Get-Service -Name $dep -ErrorAction SilentlyContinue
+            if ($null -ne $depSvc -and $depSvc.Status -eq 'Running') {
+                $null = & sc.exe stop $dep 2>&1
+            }
+        }
+        Start-Sleep -Milliseconds 500
         $null = & sc.exe stop TermService 2>&1
         $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
         $state = (Get-Service -Name 'TermService').Status.ToString()
