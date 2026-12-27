@@ -9,7 +9,7 @@ For lab/test/temporary use only. This does not replace proper RDS CAL licensing.
 - Runs as SYSTEM (administrators self-elevate through a one-shot SYSTEM scheduled task), because `GracePeriod` ACL only grants Administrators `ReadKey`.
 - Safe `TermService` restart: waits for graceful stop, verifies and terminates only the exact `svchost.exe -k termsvcs -s TermService` process if stuck in `STOP_PENDING`, waits for recovery or starts it explicitly, and restores `UmRdpService`/`SessionEnv`.
 - Backs up the `RCM` registry key before changes; verifies a fresh GracePeriod value is rebuilt and grace days are around 120; returns non-zero on failure instead of reporting false success.
-- Scheduled-task install/uninstall/status actions: SYSTEM, default every 60 days at 02:00, StartWhenAvailable, IgnoreNew, 10 minute time limit.
+- Scheduled-task install/uninstall/status actions: SYSTEM, default every 60 days at 02:00, StartWhenAvailable, IgnoreNew, 10 minute time limit; installation restricts the data directory ACL to SYSTEM and Administrators FullControl.
 
 ## Usage
 

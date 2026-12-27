@@ -88,6 +88,24 @@ function Get-GracePeriodSnapshot {
     }
 }
 
+function Protect-DataDirectory {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    }
+    $acl = Get-Acl -LiteralPath $Path
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in @($acl.Access)) {
+        [void]$acl.RemoveAccessRuleSpecific($rule)
+    }
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('NT AUTHORITY\SYSTEM', 'FullControl', $inherit, $prop, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('BUILTIN\Administrators', 'FullControl', $inherit, $prop, $allow)))
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
 function Remove-OldFiles {
     param([string]$Directory, [string]$Pattern, [int]$Keep)
     if ($Keep -lt 1 -or -not (Test-Path -LiteralPath $Directory)) { return }
@@ -448,6 +466,7 @@ function Install-RdsGraceTask {
     if (-not (Test-IsElevatedAdmin)) { throw 'administrator_required' }
     $scriptPath = Join-Path $DataDirectory 'RDS_Grace_Reset.ps1'
     if (-not (Test-Path -LiteralPath $scriptPath)) { throw 'installed_script_missing' }
+    Protect-DataDirectory -Path $DataDirectory
     foreach ($dir in @((Join-Path $DataDirectory 'logs'), (Join-Path $DataDirectory 'backups'))) {
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     }

@@ -9,7 +9,7 @@
 - 自动以 SYSTEM 执行（管理员运行时通过一次性 SYSTEM 计划任务），满足 `GracePeriod` 键 ACL 要求。
 - 安全停止并重启 `TermService`：等待超时后精确校验并终止对应服务 `svchost.exe -k termsvcs -s TermService`，再等待失败恢复或显式启动，并恢复 `UmRdpService`、`SessionEnv`。
 - 删除前自动备份 `RCM` 注册表；验证宽限期值已重建且内容变化；失败时返回非零并写日志，不再误报成功。
-- 新增 SYSTEM 计划任务安装/卸载/状态查询，默认每 60 天 02:00 执行，错过可补跑、实例互斥。
+- 新增 SYSTEM 计划任务安装/卸载/状态查询，默认每 60 天 02:00 执行，错过可补跑、实例互斥；安装时将数据目录 ACL 限制为 SYSTEM 与 Administrators 完全控制。
 
 ## 要求
 

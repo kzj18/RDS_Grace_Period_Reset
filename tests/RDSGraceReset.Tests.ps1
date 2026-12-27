@@ -161,6 +161,22 @@ Assert-True (-not [bool]$r.Success) 'backup failure reports failure'
 Assert-Equal 'registry_backup_failed' $r.Error 'backup failure error code'
 Assert-True (-not ($global:RdsTestCallLog -contains 'stop')) 'backup failure does not stop service'
 
+Write-Output '--- Data directory ACL test ---'
+$aclTestDir = Join-Path $env:TEMP ('rds-grace-acl-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $aclTestDir -Force | Out-Null
+& icacls.exe $aclTestDir /grant 'BUILTIN\Users:(OI)(CI)W' | Out-Null
+Protect-DataDirectory -Path $aclTestDir
+$acl = Get-Acl -LiteralPath $aclTestDir
+$userRules = @($acl.Access | Where-Object { $_.IdentityReference.Value -eq 'BUILTIN\Users' })
+$systemFull = @($acl.Access | Where-Object { $_.IdentityReference.Value -eq 'NT AUTHORITY\SYSTEM' -and $_.FileSystemRights -eq 'FullControl' })
+$adminFull = @($acl.Access | Where-Object { $_.IdentityReference.Value -eq 'BUILTIN\Administrators' -and $_.FileSystemRights -eq 'FullControl' })
+$protected = $acl.AreAccessRulesProtected
+Assert-Equal 0 $userRules.Count 'data directory removes BUILTIN\Users access'
+Assert-True ($systemFull.Count -ge 1) 'data directory grants SYSTEM FullControl'
+Assert-True ($adminFull.Count -ge 1) 'data directory grants Administrators FullControl'
+Assert-True $protected 'data directory disables inherited ACLs'
+Remove-Item -LiteralPath $aclTestDir -Recurse -Force -ErrorAction SilentlyContinue
+
 Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 Write-Output "RESULT: $($script:passed) passed, $($script:failed) failed"
 if ($script:failed -gt 0) { exit 1 }
