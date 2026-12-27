@@ -23,6 +23,15 @@ $script:RcmRegExePath = 'HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\R
 $script:LegacyTaskNames = @('RDS_Grace_Period_Reset', 'RDS_Grace_Period_Reset_NoReboot')
 $script:WasDependentRunning = @{}
 
+function Normalize-DirectoryPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { $Path = $PSScriptRoot }
+    $full = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($full)
+    if ($full.Length -gt $root.Length) { $full = $full.TrimEnd('\') }
+    return $full
+}
+
 function Test-IsSystem {
     try {
         $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -157,20 +166,36 @@ function New-ProductionOperations {
             return [pscustomobject]@{ State = 'Stopped'; Forced = $false }
         }
         foreach ($dep in @('UmRdpService', 'SessionEnv')) {
-            $depSvc = Get-Service -Name $dep -ErrorAction SilentlyContinue
-            if ($null -ne $depSvc -and $depSvc.Status -eq 'Running') {
+            if ($script:WasDependentRunning[$dep]) {
                 $null = & sc.exe stop $dep 2>&1
             }
         }
-        Start-Sleep -Milliseconds 500
+        $depDeadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $depDeadline) {
+            $stillRunning = $false
+            foreach ($dep in @('UmRdpService', 'SessionEnv')) {
+                if ($script:WasDependentRunning[$dep]) {
+                    $d = Get-Service -Name $dep -ErrorAction SilentlyContinue
+                    if ($null -ne $d -and $d.Status -eq 'Running') { $stillRunning = $true }
+                }
+            }
+            if (-not $stillRunning) { break }
+            Start-Sleep -Milliseconds 300
+        }
         $null = & sc.exe stop TermService 2>&1
         $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
+        $retryAt = (Get-Date).AddSeconds(2)
+        $canRetryStop = $true
         $state = (Get-Service -Name 'TermService').Status.ToString()
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 500
             $state = (Get-Service -Name 'TermService').Status.ToString()
             if ($state -eq 'Stopped') {
                 return [pscustomobject]@{ State = 'Stopped'; Forced = $false }
+            }
+            if ($state -eq 'Running' -and $canRetryStop -and (Get-Date) -ge $retryAt) {
+                $null = & sc.exe stop TermService 2>&1
+                $canRetryStop = $false
             }
         }
         return [pscustomobject]@{ State = $state; Forced = $false }
@@ -185,13 +210,21 @@ function New-ProductionOperations {
         $svc = Get-CimInstance Win32_Service -Filter "Name='TermService'" -ErrorAction Stop
         $processId = [int]$svc.ProcessId
         if ($processId -le 0) {
-            return [pscustomobject]@{ Pid = 0 }
+            throw 'term_process_missing'
         }
         $proc = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $processId) -ErrorAction Stop
         if ($null -eq $proc -or $proc.Name -ne 'svchost.exe' -or $proc.CommandLine -notmatch 'termsvcs' -or $proc.CommandLine -notmatch 'TermService') {
             throw 'term_process_identity_mismatch'
         }
         $null = & taskkill.exe /f /pid $processId 2>&1
+        $killDeadline = (Get-Date).AddSeconds(5)
+        do {
+            Start-Sleep -Milliseconds 200
+            $alive = Get-Process -Id $processId -ErrorAction SilentlyContinue
+        } while ($null -ne $alive -and (Get-Date) -lt $killDeadline)
+        if ($null -ne $alive) {
+            throw 'term_process_kill_failed'
+        }
         return [pscustomobject]@{ Pid = $processId }
     }
     $ops.StartTermService = {
@@ -212,12 +245,21 @@ function New-ProductionOperations {
                 $state = Get-ServiceStateText 'TermService'
             }
         }
+        $dependentsOk = $true
         foreach ($dep in @('UmRdpService', 'SessionEnv')) {
             if ($script:WasDependentRunning.ContainsKey($dep) -and $script:WasDependentRunning[$dep]) {
                 $d = Get-Service -Name $dep -ErrorAction SilentlyContinue
-                if ($null -ne $d -and $d.Status -ne 'Running') {
+                if ($null -eq $d -or $d.Status -ne 'Running') {
                     try { Start-Service -Name $dep -ErrorAction Stop } catch { }
+                }
+                $depDeadline = (Get-Date).AddSeconds(10)
+                do {
+                    $d = Get-Service -Name $dep -ErrorAction SilentlyContinue
+                    if ($null -ne $d -and $d.Status -eq 'Running') { break }
                     Start-Sleep -Milliseconds 500
+                } while ((Get-Date) -lt $depDeadline)
+                if ($null -eq $d -or $d.Status -ne 'Running') {
+                    $dependentsOk = $false
                 }
             }
         }
@@ -232,12 +274,11 @@ function New-ProductionOperations {
         return [pscustomobject]@{
             Running = ($state -eq 'Running')
             State = $state
-            DependentsRestored = $true
+            DependentsRestored = $dependentsOk
         }
     }
     return $ops
 }
-
 function Invoke-ResetWorkflow {
     param(
         [Parameter(Mandatory = $true)][hashtable]$Operations,
@@ -256,8 +297,10 @@ function Invoke-ResetWorkflow {
         Steps = @()
         CompletedAt = (Get-Date).ToUniversalTime().ToString('o')
     }
+    $stopFailed = $false
     $needRecovery = $false
     $startError = $null
+    $dependentError = $null
     $deleteOk = $false
     $deleteError = $null
     $forceError = $null
@@ -279,29 +322,30 @@ function Invoke-ResetWorkflow {
         [void]$steps.Add('stop')
         if ($stopResult.State -eq 'Stopped' -or $stopResult.State -eq 'StopPending' -or $stopResult.State -eq 'StopPendingKill') {
             $needRecovery = $true
-        } elseif ($stopResult.State -eq 'Running') {
-            throw 'service_stop_failed'
         } else {
+            $stopFailed = $true
             $needRecovery = $true
         }
-        try {
-            $deleteOk = [bool](& $Operations.RemoveGracePeriodKey)
-            [void]$steps.Add('remove')
-        } catch {
-            $deleteOk = $false
-            $deleteError = $_.Exception.Message
-            [void]$steps.Add('remove-failed')
-        }
-        if ($stopResult.State -eq 'StopPending') {
+        if (-not $stopFailed) {
             try {
-                [void](& $Operations.ForceTerminateTermService)
-                $result.ForcedStop = $true
-                [void]$steps.Add('force')
+                $deleteOk = [bool](& $Operations.RemoveGracePeriodKey)
+                [void]$steps.Add('remove')
             } catch {
-                $forceError = $_.Exception.Message
-                [void]$steps.Add('force-failed')
+                $deleteOk = $false
+                $deleteError = $_.Exception.Message
+                [void]$steps.Add('remove-failed')
             }
-            $needRecovery = $true
+            if ($stopResult.State -eq 'StopPending') {
+                try {
+                    [void](& $Operations.ForceTerminateTermService)
+                    $result.ForcedStop = $true
+                    [void]$steps.Add('force')
+                } catch {
+                    $forceError = $_.Exception.Message
+                    [void]$steps.Add('force-failed')
+                }
+                $needRecovery = $true
+            }
         }
         if ($needRecovery) {
             try {
@@ -309,19 +353,68 @@ function Invoke-ResetWorkflow {
                 [void]$steps.Add('start')
                 if ($null -eq $startResult -or -not [bool]$startResult.Running) {
                     $startError = 'service_not_running_after_start'
+                } elseif ($startResult.PSObject.Properties.Name -contains 'DependentsRestored' -and -not [bool]$startResult.DependentsRestored) {
+                    $dependentError = 'dependent_service_not_running'
                 }
             } catch {
                 $startError = $_.Exception.Message
                 if ([string]::IsNullOrWhiteSpace($startError)) { $startError = 'service_not_running_after_start' }
             }
         }
+        if ($stopFailed) { throw 'service_stop_failed' }
         if ($null -ne $startError) { throw $startError }
-        if ($null -ne $deleteError) { throw $deleteError }
-        if (-not $deleteOk) { throw 'grace_key_delete_failed' }
+        if ($null -ne $dependentError) { throw $dependentError }
         if ($null -ne $forceError) { throw $forceError }
+
         $after = & $Operations.GetStatus 'after'
+        $valueFresh = ($after.ValueExists -and ((-not $before.ValueExists) -or ($after.ValueSha256 -ne $before.ValueSha256)))
+        $daysOk = ($null -ne $after.GraceDays -and $after.GraceDays -ge 110 -and $after.GraceDays -le 120)
+        $needsRetry = ((-not $deleteOk) -or ($null -ne $deleteError) -or (-not $valueFresh) -or (-not $daysOk))
+        if ($after.ServiceState -ne 'Running') { throw 'service_not_running_after_start' }
+
+        if ($needsRetry) {
+            [void]$steps.Add('retry')
+            $deleteOk = $false
+            $deleteError = $null
+            try {
+                $deleteOk = [bool](& $Operations.RemoveGracePeriodKey)
+                [void]$steps.Add('retry-remove')
+            } catch {
+                $deleteOk = $false
+                $deleteError = $_.Exception.Message
+                [void]$steps.Add('retry-remove-failed')
+            }
+            if (-not $deleteOk) {
+                if ($deleteError) { throw $deleteError }
+                throw 'grace_key_delete_failed'
+            }
+            $stop2 = & $Operations.StopTermService $StopTimeoutSeconds
+            [void]$steps.Add('retry-stop')
+            if ($stop2.State -eq 'StopPending') {
+                try {
+                    [void](& $Operations.ForceTerminateTermService)
+                    $result.ForcedStop = $true
+                    [void]$steps.Add('retry-force')
+                } catch {
+                    throw $_.Exception.Message
+                }
+            } elseif ($stop2.State -ne 'Stopped') {
+                try { [void](& $Operations.StartTermService) } catch { }
+                throw 'service_stop_failed'
+            }
+            $start2 = & $Operations.StartTermService
+            [void]$steps.Add('retry-start')
+            if ($null -eq $start2 -or -not [bool]$start2.Running) { throw 'service_not_running_after_start' }
+            if ($start2.PSObject.Properties.Name -contains 'DependentsRestored' -and -not [bool]$start2.DependentsRestored) { throw 'dependent_service_not_running' }
+            $after = & $Operations.GetStatus 'after'
+        }
+
         $result.AfterDays = $after.GraceDays
         if ($after.ServiceState -ne 'Running') { throw 'service_not_running_after_start' }
+        if (-not $deleteOk) {
+            if ($deleteError) { throw $deleteError }
+            throw 'grace_key_delete_failed'
+        }
         if (-not $after.ValueExists) { throw 'grace_value_missing' }
         if ($before.ValueExists -and $after.ValueSha256 -eq $before.ValueSha256) { throw 'grace_value_unchanged' }
         if ($null -eq $after.GraceDays -or $after.GraceDays -lt 110 -or $after.GraceDays -gt 120) { throw 'grace_days_not_reset' }
@@ -337,7 +430,6 @@ function Invoke-ResetWorkflow {
     $result.CompletedAt = (Get-Date).ToUniversalTime().ToString('o')
     return $result
 }
-
 function Write-ResetResultFiles {
     param(
         [string]$DataDirectory,
@@ -377,6 +469,7 @@ function Invoke-RdsGraceReset {
         [switch]$Quiet
     )
     if (-not (Test-IsSystem)) { throw 'system_required' }
+    $DataDirectory = Normalize-DirectoryPath $DataDirectory
     $logDir = Join-Path $DataDirectory 'logs'
     $backupDir = Join-Path $DataDirectory 'backups'
     foreach ($dir in @($logDir, $backupDir)) {
@@ -384,7 +477,7 @@ function Invoke-RdsGraceReset {
     }
     $ops = New-ProductionOperations -StartTimeout $StartTimeoutSeconds
     $result = Invoke-ResetWorkflow -Operations $ops -BackupDirectory $backupDir -Retain $Retain -StopTimeoutSeconds $StopTimeoutSeconds
-    try { Write-ResetResultFiles -DataDirectory $DataDirectory -Retain $Retain -Result $result } catch { }
+    try { Write-ResetResultFiles -DataDirectory $DataDirectory -Retain $Retain -Result $result } catch { try { [Console]::Error.WriteLine('WARNING: result log write failed: ' + $_.Exception.Message) } catch { } }
     if (-not $Quiet) {
         Write-Output ('RDS grace reset: ' + $(if ($result.Success) { 'SUCCESS' } else { 'FAILED' }))
         Write-Output ('Before days: ' + [string]$result.BeforeDays + '; After days: ' + [string]$result.AfterDays)
@@ -402,6 +495,7 @@ function Invoke-SelfElevatedReset {
         [int]$StartTimeoutSeconds
     )
     if (-not (Test-IsElevatedAdmin)) { throw 'administrator_required' }
+    $DataDirectory = Normalize-DirectoryPath $DataDirectory
     $oneShotName = 'RDS-Grace-Reset-Oneshot-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
     $resultPath = Join-Path $DataDirectory ('oneshot-' + [guid]::NewGuid().ToString('N') + '.json')
     if (-not (Test-Path -LiteralPath $DataDirectory)) { New-Item -ItemType Directory -Path $DataDirectory -Force | Out-Null }
@@ -413,13 +507,30 @@ function Invoke-SelfElevatedReset {
     try {
         Register-ScheduledTask -TaskName $oneShotName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
         $registered = $true
+        $startedLocal = Get-Date
         Start-ScheduledTask -TaskName $oneShotName
+        Start-Sleep -Milliseconds 600
         $deadline = (Get-Date).AddSeconds(180)
+        $completed = $false
         do {
             Start-Sleep -Milliseconds 500
             $task = Get-ScheduledTask -TaskName $oneShotName -ErrorAction SilentlyContinue
-            if ($null -eq $task -or $task.State -ne 'Running') { break }
+            $info = Get-ScheduledTaskInfo -TaskName $oneShotName -ErrorAction SilentlyContinue
+            if ($null -eq $task -or $null -eq $info) { break }
+            $runStarted = ($info.LastRunTime -ge $startedLocal.AddSeconds(-2))
+            $notRunning = ($task.State -ne 'Running' -and $task.State -ne 'Queued')
+            $finishedCode = ($info.LastTaskResult -ne 267009 -and $info.LastTaskResult -ne 267011)
+            if ($runStarted -and $notRunning -and $finishedCode) {
+                $completed = $true
+                break
+            }
         } while ((Get-Date) -lt $deadline)
+        if ($completed) {
+            $fileDeadline = (Get-Date).AddSeconds(5)
+            while (-not (Test-Path -LiteralPath $resultPath) -and (Get-Date) -lt $fileDeadline) {
+                Start-Sleep -Milliseconds 200
+            }
+        }
         if (Test-Path -LiteralPath $resultPath) {
             $text = [IO.File]::ReadAllText($resultPath, [Text.Encoding]::UTF8)
             return ($text | ConvertFrom-Json)
@@ -430,7 +541,6 @@ function Invoke-SelfElevatedReset {
         if (Test-Path -LiteralPath $resultPath) { Remove-Item -LiteralPath $resultPath -Force -ErrorAction SilentlyContinue }
     }
 }
-
 function Get-RdsGraceTaskStatus {
     param([string]$TaskName)
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -464,6 +574,7 @@ function Install-RdsGraceTask {
         [int]$StartTimeoutSeconds
     )
     if (-not (Test-IsElevatedAdmin)) { throw 'administrator_required' }
+    $DataDirectory = Normalize-DirectoryPath $DataDirectory
     $scriptPath = Join-Path $DataDirectory 'RDS_Grace_Reset.ps1'
     if (-not (Test-Path -LiteralPath $scriptPath)) { throw 'installed_script_missing' }
     Protect-DataDirectory -Path $DataDirectory
@@ -534,6 +645,7 @@ function Invoke-CheckAction {
 if ($MyInvocation.InvocationName -ne '.') {
     $exitCode = 0
     try {
+        $DataDirectory = Normalize-DirectoryPath $DataDirectory
         switch ($Action) {
             'Check' { Invoke-CheckAction -Quiet:$Quiet }
             'Reset' {

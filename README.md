@@ -13,7 +13,7 @@
 
 ## 要求
 
-- Windows Server 2008 R2 及以上（已在 Windows Server 2022 Standard Evaluation 实测）。
+- 核心重置面向具备 PowerShell 5.1 的 Windows Server；计划任务安装/自提升使用 ScheduledTasks 模块，需要 Windows Server 2012 及以上（已在 Windows Server 2022 Standard 实测）。
 - 以管理员身份运行；核心操作需要 SYSTEM 权限。
 - PowerShell 5.1。
 

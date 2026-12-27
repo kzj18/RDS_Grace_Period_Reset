@@ -39,6 +39,7 @@ foreach ($name in $wrappers) {
     $path = Join-Path $repoRoot $name
     $text = if (Test-Path -LiteralPath $path) { [IO.File]::ReadAllText($path) } else { '' }
     Assert-True ($text -match 'RDS_Grace_Reset\.ps1') "$name delegates to RDS_Grace_Reset.ps1"
+    Assert-True ($text -notmatch '-DataDirectory "%~dp0"') "$name avoids trailing-backslash quoted path"
 }
 
 $psFiles = @(Get-ChildItem -LiteralPath $repoRoot -Filter '*.ps1' -File)
@@ -57,6 +58,10 @@ if (-not (Test-Path -LiteralPath $corePath)) {
     exit 1
 }
 . $corePath
+
+$normalized = Normalize-DirectoryPath ((Join-Path $env:TEMP 'rds-grace-normalize') + '\')
+Assert-Equal (Join-Path $env:TEMP 'rds-grace-normalize') $normalized 'trailing backslash is removed from DataDirectory'
+Assert-Equal 'C:\' (Normalize-DirectoryPath 'C:\') 'drive root keeps trailing backslash'
 
 Write-Output '--- Workflow tests ---'
 function New-TestOps {
@@ -93,7 +98,7 @@ function New-TestOps {
         StartTermService = ({
             [void]$global:RdsTestCallLog.Add('start')
             if ($Config.StartThrows) { throw 'service_start_failed' }
-            [pscustomobject]@{ Running = [bool]$Config.StartRunning; State = if ($Config.StartRunning) { 'Running' } else { 'Stopped' }; DependentsRestored = [bool]$Config.StartRunning }
+            [pscustomobject]@{ Running = [bool]$Config.StartRunning; State = if ($Config.StartRunning) { 'Running' } else { 'Stopped' }; DependentsRestored = if ($Config.ContainsKey('DependentsRestored')) { [bool]$Config.DependentsRestored } else { [bool]$Config.StartRunning } }
         }).GetNewClosure()
     }
     return $state
@@ -139,6 +144,13 @@ $r = Invoke-ResetWorkflow -Operations $ops -BackupDirectory $tempDir -Retain 5 -
 Assert-True (-not [bool]$r.Success) 'service_stop_failure reports failure'
 Assert-Equal 'service_stop_failed' $r.Error 'service_stop_failure error code'
 Assert-True (-not ($global:RdsTestCallLog -contains 'remove')) 'service_stop_failure does not delete key'
+Assert-True ($global:RdsTestCallLog -contains 'start') 'service_stop_failure restores dependents'
+
+# 5b. Dependent service failure reports failure
+$ops = New-TestOps @{ Before = $baseBefore; After = $baseAfter; StopState = 'Stopped'; RemoveResult = $true; StartRunning = $true; DependentsRestored = $false }
+$r = Invoke-ResetWorkflow -Operations $ops -BackupDirectory $tempDir -Retain 5 -StopTimeoutSeconds 10
+Assert-True (-not [bool]$r.Success) 'dependent restart failure reports failure'
+Assert-Equal 'dependent_service_not_running' $r.Error 'dependent restart failure error code'
 
 # 6. Stale grace value after restart is failure
 $staleAfter = @{ GraceDays = 119; ValueExists = $true; ValueSha256 = 'oldhash'; ServiceState = 'Running' }
