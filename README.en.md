@@ -1,22 +1,34 @@
-**语言 / Language:** [中文](README.md) | English
+# Windows Server RDS Grace Period Reset (Fixed)
 
-[aiv123.com](https://aiv123.com/) · AI tools directory, 600+ tools in one place
+For lab/test/temporary use only. This does not replace proper RDS CAL licensing.
 
-## 🚀 Recommended: [ofox.ai](https://ofox.io/x/aiv123)
+## Fixes
 
-> **In short**: One account for the latest GPT / Claude / Gemini and **100+** top models. First top-up gets an extra **$3** credit.
+- All `.bat` entrypoints are ASCII + CRLF, avoiding GBK/line-ending parsing failures.
+- Core logic moved to `RDS_Grace_Reset.ps1` (PowerShell 5.1).
+- Runs as SYSTEM (administrators self-elevate through a one-shot SYSTEM scheduled task), because `GracePeriod` ACL only grants Administrators `ReadKey`.
+- Safe `TermService` restart: waits for graceful stop, verifies and terminates only the exact `svchost.exe -k termsvcs -s TermService` process if stuck in `STOP_PENDING`, waits for recovery or starts it explicitly, and restores `UmRdpService`/`SessionEnv`.
+- Backs up the `RCM` registry key before changes; verifies a fresh GracePeriod value is rebuilt and grace days are around 120; returns non-zero on failure instead of reporting false success.
+- Scheduled-task install/uninstall/status actions: SYSTEM, default every 60 days at 02:00, StartWhenAvailable, IgnoreNew, 10 minute time limit.
 
-Text, image, video, and embeddings in one place. Caching supported — repeat calls stay cheaper and faster.
+## Usage
 
-[👉 Sign up](https://ofox.io/x/aiv123) · Global dedicated lines · Enterprise SLA · No conversation retention
+```bat
+RDS_Grace_Period_Reset_NoReboot.bat
+Check_GracePeriod.bat
+```
 
-| ⚡️ Faster & Leaner | 🧠 Models & Modalities | 🛡️ Privacy |
-|:---:|:---:|:---:|
-| Global lines, enterprise SLA, plus caching | 100+ models · text / image / video / embeddings | No conversation retention |
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\RDS_Grace_Reset.ps1 -Action Check
+powershell -NoProfile -ExecutionPolicy Bypass -File .\RDS_Grace_Reset.ps1 -Action InstallTask -IntervalDays 60 -StartTime 02:00 -DataDirectory "C:\ProgramData\RDS-Grace-Reset"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\RDS_Grace_Reset.ps1 -Action TaskStatus
+powershell -NoProfile -ExecutionPolicy Bypass -File .\RDS_Grace_Reset.ps1 -Action UninstallTask
+```
 
-## ☕ Buy Me a Coke
+Logs and registry backups are stored under `<DataDirectory>\logs` and `<DataDirectory>\backups` (latest 10 each). `last-result.json` records the latest result.
 
-Open source takes effort — sponsorship is welcome:  
-👉 [爱发电 / Afdian](https://ifdian.net/a/shellsec)
+Test on Windows PowerShell 5.1:
 
----
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\RDSGraceReset.Tests.ps1
+```

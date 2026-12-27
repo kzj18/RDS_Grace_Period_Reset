@@ -1,591 +1,97 @@
-**语言 / Language:** 中文 | [English](README.en.md)
+# Windows Server RDS 宽限期重置工具（修复版）
 
-[aiv123.com](https://aiv123.com/) · AI 工具导航，600+ 工具一网打尽
+> 仅用于实验室、测试或临时应急环境；不能替代正式 RDS CAL 授权。Windows 系统激活（KMS）与 RDS CAL 是不同许可。
 
-## 🚀 推荐使用 [ofox.ai](https://ofox.io/x/aiv123)
+## 修复内容
 
-> **一句话**：一个账号直达最新 GPT / Claude / Gemini 等 **100+** 顶尖模型，首充额外赠 **$3** 额度。
+- 批处理入口全部使用 ASCII + CRLF，避免 GBK/换行导致的 `cmd.exe` 解析错误。
+- 核心逻辑改为 PowerShell 5.1 脚本 `RDS_Grace_Reset.ps1`。
+- 自动以 SYSTEM 执行（管理员运行时通过一次性 SYSTEM 计划任务），满足 `GracePeriod` 键 ACL 要求。
+- 安全停止并重启 `TermService`：等待超时后精确校验并终止对应服务 `svchost.exe -k termsvcs -s TermService`，再等待失败恢复或显式启动，并恢复 `UmRdpService`、`SessionEnv`。
+- 删除前自动备份 `RCM` 注册表；验证宽限期值已重建且内容变化；失败时返回非零并写日志，不再误报成功。
+- 新增 SYSTEM 计划任务安装/卸载/状态查询，默认每 60 天 02:00 执行，错过可补跑、实例互斥。
 
-文本、图像、视频、向量一站调用；支持缓存，重复请求更省更快。
+## 要求
 
-[👉 注册领取](https://ofox.io/x/aiv123) · 全球专线 · 企业级 SLA · 不留存对话
+- Windows Server 2008 R2 及以上（已在 Windows Server 2022 Standard Evaluation 实测）。
+- 以管理员身份运行；核心操作需要 SYSTEM 权限。
+- PowerShell 5.1。
 
-| ⚡️ 极速更省 | 🧠 模型与模态 | 🛡️ 隐私安全 |
-|:---:|:---:|:---:|
-| 全球专线，企业级 SLA，支持缓存 | 100+ 模型 · 文本 / 图像 / 视频 / 向量 | 不留存任何对话 |
+## 推荐用法
 
-## ☕ 请我喝可乐
+### 手动重置（无重启）
 
-开源不易，欢迎赞助支持：  
-👉 [爱发电](https://ifdian.net/a/shellsec)
-
----
-
-# Windows Server RDS宽限期重置工具
-
-## 概述
-
-本工具包用于解决 Windows Server 远程桌面服务（RDS）宽限期问题。当系统提示「远程桌面授权模式尚未配置，远程桌面服务将在 120 天内停止工作」时，可通过删除 `GracePeriod` 注册表项并重启 RDS 服务，将宽限期倒计时重置为 120 天。
-
-> **重要**：本工具**不能替代正版 RDS CAL 授权**，仅重置宽限期计时器，属于临时应急方案。
-
-## 当前状态
-
-| 项目 | 状态 |
-|------|------|
-| 全部 8 个 `.bat` 脚本 | ✅ 已修复编码（GBK），可正常使用 |
-| `Check_GracePeriod.ps1` | ✅ UTF-8，可正常使用 |
-| 核心操作顺序 | ✅ 先停 `TermService` → 删注册表 → 再启动服务 |
-| 已知编码报错 | ✅ 已解决（`'xxx' is not recognized`） |
-
-## 你需要哪些脚本？
-
-大多数情况 **只需 2 个**；需要自动化时 **再加 1 个**。
-
-| 优先级 | 脚本 | 用途 |
-|--------|------|------|
-| **必用** | `RDS_Grace_Period_Reset_NoReboot.bat` | 重置宽限期（生产环境首选） |
-| **建议** | `Check_GracePeriod_Simple.bat` | 快速检查注册表与服务状态 |
-| **可选** | `Create_Scheduled_Task_NoReboot.bat` | 创建计划任务，每 2 个月自动重置 |
-| 兜底 | `RDS_Grace_Period_Reset.bat` | 无重启版无效时；配合重启整台服务器 |
-| 兜底 | `Create_Scheduled_Task.bat` | 每 3 个月自动重置并重启服务器 |
-| 按需 | `Check_GracePeriod.bat` / `Check_GracePeriod.ps1` | 需要更详细的检查信息 |
-| 按需 | `Delete_Scheduled_Tasks.bat` | 删除已创建的计划任务 |
-
-**最短流程（3 步）：**
-
-1. 右键以管理员身份运行 `RDS_Grace_Period_Reset_NoReboot.bat`
-2. 重新登录 RDS 会话，确认宽限期约 120 天
-3. （可选）运行 `Check_GracePeriod_Simple.bat` 做辅助验证
-
-## 效果说明
-
-### 是否有效？
-
-**有效，但有前提和限制。** 本工具采用业界长期使用的注册表重置方式，原理成立，脚本实现规范；在合适的 Windows Server 版本上通常能成功重置宽限期。
-
-| 方面 | 说明 |
-|------|------|
-| 原理 | 删除 `GracePeriod` 注册表项后，Windows 在 `TermService` 启动时会重新创建该项，宽限期回到 120 天 |
-| 2008 / 2012 系列 | 通常有效，为主要测试平台 |
-| 2016 / 2019 / 2022 | 可能有效，需在目标环境实测；新系统可能有额外安全限制 |
-| 持久性 | 仅重置 120 天倒计时，**不安装 CAL**；到期后警告会再次出现 |
-| 合规性 | 可能违反 Microsoft 许可协议，长期应购买正版 RDS CAL |
-
-### 如何确认重置成功？
-
-验证优先级（由可靠到间接）：
-
-1. **重新登录 RDS 会话** — 查看宽限期提示是否显示约 120 天（最可靠）
-2. **PowerShell WMI 查询** — `(Get-WmiObject -Class Win32_TerminalServiceSetting -Namespace root\cimv2\TerminalServices).GracePeriodDays`（部分旧版本不支持）
-3. **检查脚本** — 运行 `Check_GracePeriod_Simple.bat` 或 `Check_GracePeriod.ps1`（仅能间接判断）
-
-若执行后未生效，请先**重启整台服务器**；2016 及以上还需检查 UAC、Windows Defender、注册表权限。
-
-### 两个版本怎么选？
-
-两个重置脚本的核心操作顺序**已一致**（先停服务 → 删注册表 → 再启动服务），区别仅在于是否重启整台服务器：
-
-| 脚本 | 服务中断 | 是否重启服务器 | 适用场景 |
-|------|----------|----------------|----------|
-| `RDS_Grace_Period_Reset_NoReboot.bat` | 约 1–2 分钟 | 否 | **生产环境首选** |
-| `RDS_Grace_Period_Reset.bat` | 约 1–2 分钟 | 可选（建议重启） | 兜底方案、测试环境 |
-
-**建议优先使用无重启版**；若重置后宽限期仍未恢复，再试标准版并重启服务器。
-
-## 兼容性说明
-
-### 完全支持的版本（通常有效）
-- **Windows Server 2012 R2** ✅ 主要测试版本
-- **Windows Server 2012** ✅
-- **Windows Server 2008 R2** ✅
-- **Windows Server 2008** ✅
-
-### 部分支持的版本（需实测）
-- **Windows Server 2016** ⚠️ 可能有效，需检查 UAC / Defender / 注册表权限
-- **Windows Server 2019** ⚠️ 可能有效，建议先在测试环境验证
-- **Windows Server 2022** ⚠️ 可能有效，安全机制更严格，需实测
-
-### 版本差异说明
-- **2008/2008 R2/2012/2012 R2**: 注册表路径和服务名称完全相同，脚本可直接使用
-- **2016及以上版本**: 
-  - 注册表结构基本相同，但可能有额外的安全限制
-  - 某些版本可能使用不同的授权验证机制
-  - 建议先在测试环境验证
-
-### 注册表路径对比
-所有支持版本的注册表路径都相同：
-```
-HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server\RCM\GracePeriod
-```
-
-## 文件说明
-
-> 日常使用关注上表 **必用 / 建议 / 可选** 三行即可，其余脚本按需使用。
-
-### 核心脚本
-
-#### 1. RDS_Grace_Period_Reset.bat
-- **功能**: 手动重置 RDS 宽限期（标准版，可选重启服务器）
-- **操作顺序**: 备份 → 停止 TermService → 删除注册表 → 启动 TermService → 可选重启服务器
-- **特点**: 支持自动模式（计划任务调用时自动重启服务器）、自动备份注册表
-- **适用场景**: 无重启版未生效时的兜底方案
-- **计划任务模式**: 传递 `auto` 参数时自动重启服务器
-
-#### 2. RDS_Grace_Period_Reset_NoReboot.bat ⭐ 推荐
-- **功能**: 无需重启服务器的重置脚本
-- **操作顺序**: 备份 → 停止 TermService → 删除注册表 → 启动 TermService → 验证
-- **特点**: 中断约 1–2 分钟、自动记录日志（`RDS_Reset_Log_*.txt`）、支持自动模式
-- **适用场景**: **生产环境首选**
-
-### 计划任务管理脚本
-
-#### 3. Create_Scheduled_Task.bat
-- **功能**: 创建自动化计划任务（标准版-需重启）
-- **作用**: 设置每3个月自动执行重置脚本并重启服务器
-- **特点**:
-  - 自动传递 `auto` 参数实现自动重启
-  - 使用系统最高权限运行
-  - 执行时间：凌晨2:00
-- **使用**: 右键以管理员身份运行
-
-#### 4. Create_Scheduled_Task_NoReboot.bat
-- **功能**: 创建无重启版本的计划任务
-- **作用**: 设置自动化执行，可选择执行频率
-- **特点**:
-  - 支持自定义执行频率（每月/每2个月/每3个月/自定义）
-  - 支持选择执行时间（凌晨 1:00–6:00 或自定义）
-  - 自动重试机制（失败时10分钟后重试）
-  - 生成监控脚本
-- **使用**: 右键以管理员身份运行
-
-#### 5. Delete_Scheduled_Tasks.bat
-- **功能**: 删除所有RDS相关计划任务
-- **作用**: 清理已创建的自动化任务和相关文件
-- **特点**:
-  - 显示任务详细信息
-  - 可选择删除日志和备份文件
-- **使用**: 右键以管理员身份运行
-
-#### 6. Cleanup_Old_Files.bat
-- **功能**: 清理旧的备份/日志文件（内部辅助脚本）
-- **作用**: 按修改时间排序，只保留最新 N 份，删除更早的文件
-- **默认保留**: 5 份（可通过环境变量 `KEEP_BACKUPS` 修改）
-- **调用方式**: 由两个重置脚本在每次执行完成后自动调用，无需手动运行
-
-### 验证和检查脚本
-
-#### 7. Check_GracePeriod.bat
-- **功能**: 检查RDS宽限期状态的完整工具
-- **作用**: 通过多种方法验证宽限期是否已重置
-- **检查方法**:
-  1. 检查注册表GracePeriod项
-  2. 检查TermService服务状态
-  3. 通过PowerShell WMI查询宽限期天数
-- **使用**: 右键以管理员身份运行
-
-#### 8. Check_GracePeriod_Simple.bat
-- **功能**: 简化版宽限期检查工具
-- **作用**: 快速检查宽限期状态（避免复杂的PowerShell命令）
-- **特点**: 简单可靠，适合快速验证
-- **使用**: 右键以管理员身份运行
-
-#### 9. Check_GracePeriod.ps1
-- **功能**: PowerShell版本的检查脚本
-- **作用**: 提供更详细的宽限期信息
-- **特点**: 
-  - 彩色输出
-  - 详细的系统信息
-  - 跨版本兼容性更好
-- **使用**: 右键以管理员身份运行（PowerShell）
-
-## 快速开始
-
-### 🚀 推荐方案：无重启版本
-**适用于生产环境，影响最小**
-
-**立即解决问题（无重启）:**
-1. 右键点击 `RDS_Grace_Period_Reset_NoReboot.bat`
-2. 选择「以管理员身份运行」
-3. 脚本会自动处理，仅重启 RDS 服务（约 1–2 分钟中断）
-4. 无需重启服务器，宽限期应重置为 120 天
-5. 重新登录 RDS 会话验证；也可运行 `Check_GracePeriod_Simple.bat` 做初步检查
-
-**设置自动化（无重启）:**
-1. 右键点击 `Create_Scheduled_Task_NoReboot.bat`
-2. 选择"以管理员身份运行"
-3. 选择执行频率（推荐每2个月）
-4. 选择执行时间（推荐凌晨 2:00，可选 1:00–6:00 或自定义）
-5. 系统将创建全自动计划任务
-6. 任务执行时会自动调用脚本，无需人工干预
-
-### 🔄 标准方案：需重启版本
-**适用于无重启版未生效时的兜底方案**
-
-**立即解决问题（需重启）:**
-1. 右键点击 `RDS_Grace_Period_Reset.bat` → 以管理员身份运行
-2. 脚本会先停服务、删注册表、再启动服务
-3. 按提示**重启整台服务器**以确保完全生效
-4. 重新登录 RDS 会话验证
-
-**设置自动化（需重启）:**
-1. 右键点击 `Create_Scheduled_Task.bat`
-2. 选择"以管理员身份运行"  
-3. 系统将创建每3个月自动执行的计划任务
-4. 任务执行时会自动重启服务器（无需人工确认）
-5. 可选择立即测试运行一次
-
-### 🔍 验证宽限期状态
-
-**检查重置是否成功（按优先级）:**
-
-1. **重新登录 RDS 会话** — 查看宽限期提示是否显示约 120 天（最可靠）
-2. 运行 `Check_GracePeriod_Simple.bat` 做快速检查（注册表项、服务状态）
-3. 需要详细信息时运行 `Check_GracePeriod.ps1` 或 `Check_GracePeriod.bat`
-4. 若仍未生效 → 重启整台服务器；2016+ 检查 UAC / Defender / 注册表权限
-
-### 🗑️ 删除自动化任务
-**清理所有计划任务:**
-1. 右键点击 `Delete_Scheduled_Tasks.bat`
-2. 选择"以管理员身份运行"
-3. 选择删除选项（可删除单个或全部任务）
-4. 可选择清理相关日志和备份文件
-
-## 详细操作步骤
-
-### 🚀 无重启版本操作步骤（推荐）
-
-**手动重置步骤:**
-1. **备份注册表**: 脚本会自动备份相关注册表项
-2. **检查服务状态**: 检测当前RDS服务运行状态
-3. **停止RDS服务**: 临时停止远程桌面服务（1-2分钟）
-4. **删除宽限期项**: 删除 `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server\RCM\GracePeriod`
-5. **清理缓存**: 清理相关系统缓存文件
-6. **重启RDS服务**: 重新启动远程桌面服务
-7. **验证结果**: 自动验证重置是否成功
-8. **应用优化**: 刷新组策略和重新注册组件
-9. **生成日志**: 自动生成详细的执行日志文件
-
-**无重启版计划任务设置:**
-- **任务名称**: RDS_Grace_Period_Reset_NoReboot
-- **执行频率**: 可选择（推荐每2个月）
-- **执行时间**: 可选择（凌晨 1:00–6:00 或自定义，推荐 2:00）
-- **运行权限**: 系统最高权限
-- **执行模式**: 自动模式（传递 `auto` 参数）
-- **服务中断**: 仅1-2分钟RDS服务重启
-- **自动重试**: 失败时10分钟后重试
-- **日志记录**: 详细的执行日志
-
-### 🔄 标准版本操作步骤
-
-**手动重置步骤:**
-1. **备份注册表**: 脚本自动备份 RCM 注册表项
-2. **停止 RDS 服务**: 临时停止 TermService
-3. **删除宽限期项**: 删除 `GracePeriod` 注册表项
-4. **启动 RDS 服务**: 重新启动 TermService
-5. **验证结果**: 检查 GracePeriod 项是否重新创建
-6. **重启服务器**: 建议重启以确保更改完全生效
-
-**标准版计划任务设置:**
-- **任务名称**: RDS_Grace_Period_Reset
-- **执行频率**: 每3个月
-- **执行时间**: 凌晨2:00
-- **运行权限**: 系统最高权限
-- **执行模式**: 自动模式（传递 `auto` 参数）
-- **自动重启**: 执行后自动重启服务器（无需确认）
-
-## 自动模式说明
-
-### 计划任务自动执行
-当脚本通过计划任务调用时，会自动传递 `auto` 参数：
-- **标准版**: 自动重启服务器，无需人工确认
-- **无重启版**: 自动执行，静默退出，不显示暂停提示
-
-### 手动执行模式
-直接双击脚本运行：
-- **标准版**: 会询问用户是否重启服务器
-- **无重启版**: 执行完成后显示暂停，等待查看日志
-
-## 注册表操作详解
-
-### 目标注册表路径
-```
-HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server\RCM\GracePeriod
-```
-
-### 操作原理
-
-1. Windows 通过 `GracePeriod` 注册表项记录加密的宽限期倒计时
-2. 删除该项后，`TermService` 重新启动时会自动重建，计数器回到 120 天
-3. **必须先停止 TermService 再删除**（两个重置脚本均已按此顺序实现），否则可能因注册表被占用而删除失败
-4. 服务重启或整台服务器重启后更改才会完全生效
-
-### 备份机制
-- 脚本执行前会自动备份整个 RCM 注册表项
-- 备份文件命名格式：
-  - 无重启版：`RCM_Backup_NoReboot_YYYYMMDD.reg`
-  - 标准版：`RCM_Backup_YYYYMMDD_HHMM.reg`
-- 备份文件保存在脚本所在目录
-- **自动清理**：每次执行完成后，通过 `Cleanup_Old_Files.bat` 只保留最新 **5** 份备份/日志，更早的自动删除
-
-#### 调整保留份数
-
-默认保留 5 份。如需修改，可在运行重置脚本**之前**设置环境变量：
-
-```cmd
-set KEEP_BACKUPS=10
+```bat
 RDS_Grace_Period_Reset_NoReboot.bat
 ```
 
-或在计划任务中设置系统/用户环境变量 `KEEP_BACKUPS=10`。
+批处理会调用 `RDS_Grace_Reset.ps1 -Action Reset`；管理员身份下会自动创建一次性 SYSTEM 任务执行并回收结果。重置通常会导致约 15–60 秒的 RDP 重连，正在运行的 RDP 会话会断开。
 
-## 文件编码说明
+### 查看状态
 
-| 文件类型 | 编码 | 说明 |
-|----------|------|------|
-| `.bat` | **GBK（ANSI）** | 适配中文 Windows，`cmd.exe` 直接解析 |
-| `.ps1` | **UTF-8** | PowerShell 脚本，正常使用即可 |
-
-> **编辑注意**：修改 `.bat` 后保存为 GBK/ANSI，**不要**保存为 UTF-8，否则会出现 `'xxx' is not recognized` 报错。
-
-## 监控和维护
-
-### 检查宽限期剩余天数
-
-**方法1：使用检查脚本（推荐）**
-```cmd
-# 运行完整检查脚本
+```bat
 Check_GracePeriod.bat
-
-# 或运行简化版
 Check_GracePeriod_Simple.bat
 ```
 
-**方法2：PowerShell命令**
+或直接运行：
+
 ```powershell
-# 在服务器上运行PowerShell命令
-(Get-WmiObject -Class Win32_TerminalServiceSetting -Namespace root\cimv2\TerminalServices).GracePeriodDays
+powershell -NoProfile -ExecutionPolicy Bypass -File .\RDS_Grace_Reset.ps1 -Action Check
+powershell -NoProfile -ExecutionPolicy Bypass -File .\RDS_Grace_Reset.ps1 -Action Check -Quiet
 ```
 
-**方法3：直接查看RDS会话**
-- 重新连接RDS会话
-- 如果重置成功，应该显示"120天"或不再显示警告
+### 持久化计划任务
 
-### 查看计划任务状态
-1. 打开"任务计划程序" (taskschd.msc)
-2. 找到以下任务之一：
-   - `RDS_Grace_Period_Reset`（标准版）
-   - `RDS_Grace_Period_Reset_NoReboot`（无重启版）
-3. 查看上次运行时间和结果
-4. 可手动运行或修改计划
+在安装目录（推荐 `C:\ProgramData\RDS-Grace-Reset`）以管理员身份运行：
 
-### 日志文件位置
-- **注册表备份文件**: `RCM_Backup_*.reg`（自动保留最新 5 份）
-- **无重启版日志**: `RDS_Reset_Log_*.txt`（自动保留最新 5 份）
-- **Windows事件日志**: 事件查看器 → Windows日志 → 系统
-
-### 监控脚本
-运行 `Create_Scheduled_Task_NoReboot.bat` 后会自动生成：
-- **Monitor_RDS_Task.bat**: 快速查看任务状态和日志
-
-## 不同版本特殊说明
-
-### Windows Server 2008/2008 R2
-- **完全兼容**: 脚本可直接使用
-- **注意事项**: 
-  - 确保安装了最新的服务包
-  - PowerShell版本可能较低，建议升级到2.0以上
-  - 某些旧版本可能需要手动启用远程桌面功能
-
-### Windows Server 2012/2012 R2  
-- **完全兼容**: 脚本可直接使用
-- **推荐版本**: 这是脚本的主要测试平台
-- **最佳实践**: 建议安装所有Windows更新
-- **注意**: WMI查询宽限期天数可能不支持，建议使用检查脚本验证
-
-### Windows Server 2016
-- **基本兼容**: 大部分功能正常
-- **可能问题**:
-  - 增强的安全策略可能阻止注册表修改
-  - 需要确保UAC设置正确
-  - Windows Defender可能误报脚本为恶意软件
-- **解决方案**: 
-  - 临时禁用Windows Defender实时保护
-  - 在组策略中允许注册表编辑
-  - 添加脚本到Windows Defender排除列表
-
-### Windows Server 2019/2022
-- **需要验证**: 建议先在测试环境验证
-- **可能问题**:
-  - 新的安全机制可能影响脚本执行
-  - 某些版本可能使用不同的授权检查方式
-  - PowerShell执行策略更加严格
-- **建议操作**:
-  - 先在测试环境验证功能
-  - 可能需要修改PowerShell执行策略
-  - 考虑使用组策略进行配置
-  - 关注Microsoft的最新授权政策变化
-
-### 版本检测方法
-在使用前可以通过以下命令检测服务器版本：
-```cmd
-# 查看Windows版本
-ver
-
-# 查看详细系统信息
-systeminfo | findstr /B /C:"OS Name" /C:"OS Version"
-
-# PowerShell查看版本
-Get-WmiObject -Class Win32_OperatingSystem | Select-Object Caption, Version
-
-# 检查RDS角色安装状态
-Get-WindowsFeature | Where-Object {$_.Name -like "*Remote*"}
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\RDS_Grace_Reset.ps1 -Action InstallTask -IntervalDays 60 -StartTime 02:00 -DataDirectory "C:\ProgramData\RDS-Grace-Reset"
 ```
 
-### 兼容性测试建议
-1. **测试环境验证**: 在生产环境使用前，先在测试服务器验证
-2. **备份系统**: 创建系统还原点或完整备份
-3. **监控日志**: 执行后检查Windows事件日志
-4. **功能验证**: 确认远程桌面连接正常工作
+任务名 `RDS-Grace-Period-Reset`，以 `NT AUTHORITY\SYSTEM` 最高权限运行，默认上次运行后 60 天的 02:00 首次执行；启用错过后补跑、互斥实例、10 分钟执行上限。也可运行 `Create_Scheduled_Task_NoReboot.bat [间隔天数] [HH:mm]`。
 
-## 故障排除
+查看/删除：
 
-### 常见问题
-
-**1. 脚本执行失败 / 出现 `'xxx' is not recognized` 错误**
-- **原因**：`.bat` 文件若为 UTF-8 编码，在中文 Windows 下会被 `cmd.exe` 按 GBK 错误解析，中文行会被拆成无效命令
-- **解决**：本仓库的 `.bat` 文件已使用 **GBK（ANSI）** 编码保存，请勿用 UTF-8 重新保存
-- 确保以管理员权限运行
-- 检查 UAC 设置
-- 临时关闭杀毒软件
-
-**2. 脚本执行失败（其他原因）**
-- 确保以管理员权限运行
-- 检查 UAC 设置
-- 临时关闭杀毒软件
-
-**3. 注册表项删除失败**
-- 使用regedit手动删除
-- 检查注册表权限设置
-- 确保没有其他程序占用
-- 尝试重启后再次执行
-
-**4. 服务重启失败**
-- 检查是否有活动的远程桌面连接
-- 手动停止并启动TermService服务
-- 检查服务依赖关系
-- 查看Windows事件日志
-
-**5. 计划任务创建失败**
-- 确保任务计划程序服务正在运行
-- 检查系统策略限制
-- 手动通过任务计划程序创建
-- 验证脚本路径是否正确
-
-**6. 编码显示问题**
-- `.bat` 批处理文件使用 **GBK（ANSI）** 编码，适配中文 Windows Server
-- `.ps1` PowerShell 脚本使用 UTF-8 编码
-- 若用 VS Code / Cursor 编辑 `.bat`，保存时请选择 **GBK** 或 **ANSI**，不要选 UTF-8
-- 如果控制台中文乱码，确认未手动执行 `chcp 65001`（旧版脚本曾误用此设置）
-
-**7. 宽限期验证失败**
-- WMI查询可能在某些版本不支持（正常现象）
-- 使用检查脚本验证注册表项
-- 重新登录RDS会话查看实际提示
-- 如果未生效，尝试重启服务器
-
-### 手动操作方法
-
-**手动删除注册表项:**
-1. 运行 `regedit`
-2. 导航到 `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server\RCM`
-3. 删除 `GracePeriod` 子项
-4. 重启服务器或RDS服务
-
-**手动重启RDS服务:**
-```cmd
-net stop TermService /y
-net start TermService
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\RDS_Grace_Reset.ps1 -Action TaskStatus
+powershell -NoProfile -ExecutionPolicy Bypass -File .\RDS_Grace_Reset.ps1 -Action UninstallTask
 ```
 
-**手动验证宽限期:**
-1. 重新连接RDS会话
-2. 查看是否还显示宽限期警告
-3. 如果显示，应该显示"120天"
+`Delete_Scheduled_Tasks.bat` 同时清理本工具和旧任务名。
 
-## 安全注意事项
+### 日志与备份
 
-### 风险提醒
-- 此方法仅为临时解决方案，不是永久修复
-- 可能违反Microsoft软件许可协议
-- 建议在测试环境先验证
-- 定期备份系统和注册表
-- 脚本会自动备份注册表，但建议额外备份
+默认在数据目录（安装目录）的 `logs/`、`backups/`（默认各保留最新 10 份），并更新 `last-result.json`。
 
-### 合规建议
-- 尽快购买正版RDS CAL授权
-- 考虑升级到支持的Windows Server版本
-- 制定长期的授权合规计划
-- 记录所有操作以备审计
+## 参数
 
-### 脚本安全
-- `.bat` 文件使用 GBK 编码，`.ps1` 文件使用 UTF-8 编码
-- 脚本包含错误处理和验证机制
-- 自动备份注册表，可随时恢复
-- 详细的日志记录，便于审计
+```text
+-Action Check|Reset|InstallTask|UninstallTask|TaskStatus
+-TaskName RDS-Grace-Period-Reset
+-IntervalDays 60
+-StartTime 02:00
+-DataDirectory <脚本目录>
+-Retain 10
+-StopTimeoutSeconds 15
+-StartTimeoutSeconds 60
+-Quiet
+```
 
-## 替代方案
+## 标准版入口
 
-### 正版解决方案
-1. **购买RDS CAL**: 联系Microsoft或授权经销商
-2. **升级系统**: 迁移到Windows Server 2016/2019/2022
-3. **云服务**: 考虑Azure Virtual Desktop
-4. **虚拟化**: 使用Hyper-V或VMware解决方案
+`RDS_Grace_Period_Reset.bat` 执行安全重置后询问是否重启服务器；传入 `auto` 参数会自动重启（计划任务模式兼容）。
 
-### 临时方案
-1. **限制并发连接**: 减少同时连接的用户数
-2. **使用控制台会话**: 通过 `/admin` 参数连接
-3. **分时使用**: 安排用户错峰使用远程桌面
+## 测试
 
-## 更新日志
+在 Windows PowerShell 5.1 中运行：
 
-### v2.1（当前版本）
-- ✅ 新增「效果说明」章节，明确工具有效性与使用限制
-- ✅ 新增「你需要哪些脚本」快速指引，明确必用 / 可选脚本
-- ✅ 新增「当前状态」与「文件编码说明」
-- ✅ 两个重置脚本统一操作顺序（先停服务再删注册表）
-- ✅ **修复 `.bat` 编码问题**：改为 GBK，移除 `chcp 65001`，解决 `'xxx' is not recognized` 报错
-- ✅ 计划任务创建脚本增加凌晨 4:00 / 5:00 / 6:00 执行时间选项
-- ✅ 新增 `Cleanup_Old_Files.bat`，自动保留最新 5 份备份/日志
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\RDSGraceReset.Tests.ps1
+```
 
-### v2.0
-- ✅ 添加自动模式支持（计划任务自动重启）
-- ✅ 改进错误处理和验证机制
-- ✅ 添加多个检查脚本（完整版和简化版）
-- ✅ 改进日期格式处理（更好的兼容性）
-- ✅ 优化计划任务创建脚本
-- ✅ 添加详细的日志记录
-- ⚠️ v2.0 曾误用 UTF-8 编码，已在 v2.1 修复
+测试覆盖批处理换行/ASCII、PowerShell 语法解析，以及正常重置、服务启动失败、删除失败、停服务挂起强杀、停服务失败、宽限期值未变化/缺失、备份失败等流程（使用注入操作，不修改系统服务）。
 
-### v1.0
-- 初始版本发布
-- 基本重置功能
-- 计划任务支持
+## 许可与免责声明
 
-## 技术支持
-
-### 联系信息
-- 如遇技术问题，请检查Windows事件日志
-- 建议在非生产环境测试
-- 保留原始系统备份以便恢复
-- 查看脚本生成的日志文件
-
-### 更新维护
-- 定期检查脚本执行结果
-- 监控系统稳定性
-- 关注Microsoft安全更新对此方法的影响
-- 验证宽限期重置是否成功
-
----
-
-**免责声明**: 此工具仅供学习和临时应急使用。使用者需自行承担相关风险，建议尽快采用正版授权解决方案。
+本工具只重置 RDS 宽限期计时器，不安装 CAL，不改变 Windows 版本或激活状态。可能不符合 Microsoft 许可协议；长期请购买并配置正式 RDS CAL。使用风险自负。
